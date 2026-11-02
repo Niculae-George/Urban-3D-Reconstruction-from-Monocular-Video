@@ -2,7 +2,7 @@
 
 **Proiect de licență · Viziune artificială · Reconstrucție 3D · Realitate virtuală**
 
-Proiectul propune transformarea unui video RGB înregistrat cu o singură cameră într-o reprezentare geometrică tridimensională a unei scene urbane. Segmentarea semantică, estimarea adâncimii și recuperarea mișcării camerei contribuie la generarea unui mesh al suprafețelor vizibile, destinat explorării în realitate virtuală.
+Proiectul propune transformarea unui video RGB înregistrat cu o singură cameră într-o reprezentare geometrică tridimensională a unei scene urbane. Rezultatul urmărit este o scenă urbană simplificată: suprafețe de drum, fațade plane și, unde observațiile permit, volume simple ale clădirilor. Mesh-ul fără texturi este destinat explorării în realitate virtuală.
 
 **Stadiu:** demonstrație de segmentare SegFormer-B0 preantrenat și diagnostic geometric sintetic. Reconstrucția completă din video și demonstrația VR reprezintă rezultate urmărite, încă nevalidate în proiect.
 
@@ -10,35 +10,79 @@ Proiectul propune transformarea unui video RGB înregistrat cu o singură camer�
 
 Reconstrucția din video monocular oferă perspectiva utilizării unei surse vizuale accesibile pentru reprezentarea spațiului real. Dificultatea centrală este recuperarea unei geometrii coerente din proiecții bidimensionale, în prezența ocluziilor, a ambiguității scării și a erorilor de percepție.
 
-Lucrarea urmărește reconstrucția drumului și a suprafețelor vizibile ale clădirilor, cu accent pe precizia contururilor și integrarea observațiilor între cadre. Rezultatul final propus este un mesh fără texturi sau culori, explorabil în Unreal Engine prin VR. Procesarea este concepută local și offline, pe scene predominant statice.
+Lucrarea urmărește forma generală și organizarea spațială a drumului și clădirilor. Ferestrele, balcoanele, ornamentele și texturile nu fac parte din rezultatul de bază. Precizia contururilor și integrarea observațiilor susțin această geometrie simplificată. Rezultatul final propus este un mesh fără texturi sau culori, explorabil în Unreal Engine prin VR. Procesarea este concepută local și offline, pe scene predominant statice.
 
-## Arhitectura propusă
+## Referință vizuală
+
+![Referință vizuală: scenă urbană cu geometrie simplificată, fără texturi](assets/urban-geometry-reference.png)
+
+*Imagine furnizată ca referință pentru rezultatul dorit; nu reprezintă un rezultat generat de proiect. Prototipul urmărește clădiri chiar mai simple, fără ferestre sau ornamente. Acoperirea geometrică depinde de suprafețele observate; imaginea nu implică recuperarea unui oraș complet dintr-un cadru.*
+
+## Abordare în două etape
+
+Primul prototip geometric folosește **un singur cadru RGB**, calibrarea camerei și modele preantrenate de segmentare și depth. Punctele valide sunt aproximate prin plane, din care rezultă un mesh parțial al drumului și fațadelor vizibile. În această etapă nu este necesară estimarea mișcării camerei.
 
 ```mermaid
 flowchart TD
-    V["Video RGB"] --> C["Selectare cadre și calibrarea camerei"]
-    C --> S["Segmentare semantică<br/>Drum · clădiri · persoane · rest + contururi"]
-    C --> D["Estimare depth<br/>Adâncime per pixel"]
-    C --> P["Estimarea mișcării camerei<br/>Rotație și translație"]
-    D --> A["Alinierea adâncimilor și camerelor<br/>în aceeași scară"]
-    P --> A
-    A --> G["Puncte 3D într-un reper comun"]
-    C -->|Calibrare K| G
-    S -->|Clase și validitate| G
-    G --> F["Filtrare și fuziune între cadre"]
-    F --> M["Mesh fără texturi"]
+    I["Cadru RGB + calibrare K"] --> S["Segmentare semantică<br/>Drum · clădire · persoană · rest"]
+    I --> D["Estimare depth preantrenată"]
+    S --> F["Selecția pixelilor de drum și clădire<br/>Filtrarea observațiilor nefiabile"]
+    D --> F
+    I -->|K| P["Puncte 3D în reperul camerei"]
+    F --> P
+    P --> G["Aproximare prin plane<br/>Drum și fațade"]
+    G --> M["Mesh simplificat, parțial"]
+```
+
+Extinderea la video folosește **cadre-cheie cu suprapunere suficientă**, fără obligația procesării fiecărui cadru. Rotația și translația aliniază observațiile; adâncimile și translațiile trebuie exprimate într-o scară compatibilă.
+
+```mermaid
+flowchart TD
+    V["Video RGB + calibrare"] --> C["Selectare cadre-cheie"]
+    C --> O["Segmentare + depth per cadru"]
+    C --> T["Estimarea camerelor<br/>Rotație și translație"]
+    O --> A["Alinierea scării și transformarea<br/>punctelor într-un reper comun"]
+    T --> A
+    A --> F["Filtrare și fuziune între vederi"]
+    F --> G["Plane și geometrie urbană simplificată"]
+    G --> M["Mesh fără texturi"]
     M --> R["Explorare VR în Unreal Engine"]
 ```
 
-Segmentarea descrie apartenența semantică a pixelilor, adâncimea poziționează suprafețele în raport cu camera, iar rotația și translația permit alinierea observațiilor. Normalele și planele locale oferă ulterior o descriere a orientării suprafețelor.
+Simplificarea reduce complexitatea suprafețelor finale, dar nu elimină problema alinierii între cadre. Un model de depth oferă geometrie relativă la fiecare cameră, fără a determina singur poziția camerelor într-o scenă comună.
 
-Prima implementare folosește SegFormer-B0 preantrenat pe ADE20K, cu regruparea predicțiilor în patru clase. Etapa următoare urmărește fine-tuning pe Mapillary Vistas. Estimarea adâncimii, camerelor și metoda de fuziune rămân componente de integrat și evaluat.
+Prima implementare folosește SegFormer-B0 preantrenat pe ADE20K, cu regruparea predicțiilor în patru clase. Fine-tuning-ul pe Mapillary Vistas rămâne primul obiectiv de învățare. Depth-ul preantrenat, aproximarea prin plane și integrarea video sunt etape propuse, încă nevalidate pe imagini reale în proiect.
+
+## Problema geometrică: orientare vizuală pe teren în pantă
+
+**Sistemul trebuie să funcționeze exclusiv din imagini RGB, fără giroscop sau IMU.** Mișcarea camerei și orientarea scenei sunt estimate vizual. Calibrarea intrinsecă K descrie proiecția camerei; nu furnizează verticala sau orientarea față de gravitație.
+
+Pe străzile în pantă, camera poate urca sau coborî urmărind drumul. Verticala imaginii diferă astfel de verticala lumii. Reconstrucția trebuie să distingă rotația camerei de geometria terenului pentru a evita clădiri înclinate artificial și străzi deformate.
+
+Abordarea teoretică propusă cuprinde:
+
+1. **Mișcare vizuală:** estimarea rotației și translației între cadre din corespondențe pe geometria statică.
+2. **Reper comun:** integrarea observațiilor într-o scară compatibilă, păstrând variațiile de înălțime ale drumului.
+3. **Verticală comună:** estimarea din muchii arhitecturale și direcții dominante, agregate între mai multe cadre în același reper.
+4. **Simplificare:** păstrarea pantelor și construirea clădirilor pe verticala comună estimată, sub ipoteza că majoritatea clădirilor sunt verticale.
+
+Pentru transformarea cameră → lume:
+
+```math
+\mathbf{p}_{\mathrm{lume}} = R_t\,\mathbf{p}_{\mathrm{cameră}} + \mathbf{t}_t
+```
+
+În reperul XYZ, Z reprezintă verticala estimată. Definirea axelor nu recuperează transformările camerelor și nu rezolvă ambiguitatea scării.
+
+**Cerință de design: verticala imaginii, normala drumului și verticala scenei sunt tratate separat.** Drumul poate fi înclinat, camera poate avea propria rotație, iar clădirile pot rămâne verticale. Nu este impusă orizontalitatea drumului; structurile realmente înclinate nu sunt îndreptate automat.
+
+Orientarea absolută față de gravitație nu poate fi garantată numai din imagini, fără ipoteze despre scenă. Verticalitatea dominantă a clădirilor este o ipoteză structurală explicită. **Propunerea nu este validată experimental:** lipsa reperelor arhitecturale, driftul camerelor și erorile de depth sau scară pot compromite orientarea și geometria reconstrucției.
 
 ## Primul obiectiv: segmentare și contururi precise
 
 Prima etapă se concentrează pe un model care identifică **drumul, clădirile, persoanele și restul scenei**, cu prioritate pentru frontierele vizibile ale regiunilor. Reprezentarea inițială include măști semantice, probabilități pe clase și contururi extrase din predicții.
 
-Frontierele semantice sunt distincte de muchiile geometrice și de variațiile de textură. Un colț între două fațade poate aparține aceleiași clase, în timp ce o umbră sau textura unei ferestre poate produce o margine vizuală fără schimbarea suprafeței. Această distincție definește interpretarea primului obiectiv.
+Frontierele semantice sunt distincte de muchiile geometrice și de variațiile de textură. Un colț între două fațade poate aparține aceleiași clase, în timp ce o umbră sau textura unei ferestre poate produce o margine vizuală fără schimbarea suprafeței. Această distincție definește interpretarea primului obiectiv. Masca semantică nu separă obligatoriu două clădiri alăturate; delimitarea unor clădiri individuale necesită indicii geometrice suplimentare și nu este garantată.
 
 ## Demonstrația de segmentare
 
@@ -92,9 +136,10 @@ Contururile sunt extrase din măștile semantice și evaluate separat față de 
 | Mapillary Vistas | Dataset principal ales pentru fine-tuning și evaluarea segmentării și contururilor |
 | ADE20K | Sursa preantrenării checkpointului SegFormer-B0 utilizat în demonstrația curentă |
 | [Cityscapes Fine](https://www.cityscapes-dataset.com/dataset-overview/) | Rezervat evaluării separate a generalizării, cu maparea etichetelor și proveniența checkpointului declarate |
+| [Mapillary Street-level Sequences (MSLS)](https://github.com/mapillary/mapillary_sls) | Sursă complementară pentru explorarea secvențelor și recunoașterea locurilor; nu înlocuiește măștile semantice Vistas |
 | [KITTI-360](https://www.cvlibs.net/datasets/kitti-360/) | Candidat pentru analiza camerelor și evaluarea reconstrucției geometrice |
 
-O arhivă Mapillary Vistas v2.0 este prezentă local în `data/downloads/`; integritatea și conținutul ei nu sunt încă validate. Condițiile de acces, licența și taxonomia ediției vor fi verificate înaintea utilizării. Demonstrația curentă folosește ponderile preantrenate pe ADE20K și poate procesa imagini proprii fără descărcarea dataseturilor.
+Prezența unei arhive în `data/downloads/` nu confirmă disponibilitatea unui dataset utilizabil; integritatea și structura datelor necesită validare separată. Condițiile de acces, licența și taxonomia ediției vor fi verificate înaintea utilizării. Demonstrația curentă folosește ponderile preantrenate pe ADE20K și poate procesa imagini proprii fără descărcarea dataseturilor.
 
 ## Evaluarea propusă
 
@@ -103,7 +148,8 @@ O arhivă Mapillary Vistas v2.0 este prezentă local în `data/downloads/`; inte
 | Segmentare | IoU per clasă; mIoU pentru cele patru clase |
 | Contururi | Precision, recall și F1 per clasă, cu rezoluție și toleranță spațială declarate |
 | Stabilitate temporală | Analiza variației predicțiilor pe secvențe separate |
-| Reconstrucție | Precizie și acoperire geometrică, cu analiza explicită a scării |
+| Geometrie pe un cadru | Eroarea aproximării prin plane, reproiecția contururilor și păstrarea discontinuităților; evaluare 3D unde există referințe |
+| Reconstrucție din secvențe | Precizie și acoperire geometrică, consistență între vederi și analiza explicită a scării |
 | Explorare VR | Inspecția mesh-ului importat și a coerenței spațiale percepute |
 
 Separarea datelor pe scene sau secvențe independente susține evaluarea generalizării. Configurațiile sunt selectate pe validation, iar datele rezervate evaluării finale rămân distincte. Proiectul nu raportează încă scoruri experimentale pentru aceste obiective.
@@ -137,7 +183,7 @@ Adaptările de mai jos reprezintă direcții experimentale ale proiectului; efic
 | Element din lucrare | Utilizare posibilă în proiect | Beneficiu și condiții |
 |---|---|---|
 | Indicii complementare: RGB, Sobel și depth | Compararea frontierelor semantice cu gradientul imaginii și discontinuitățile de adâncime | Poate evidenția contururi deplasate sau suprafețe amestecate. Sobel detectează și texturi/umbre, iar frontierele semantice nu coincid obligatoriu cu salturi de depth |
-| Depth Anything V2 integrat ca model preantrenat | Reper de comparație pentru viitorul model propriu de depth | Permite compararea metodelor de estimare a adâncimii și nu garantează scară metrică |
+| Depth Anything V2 integrat ca model preantrenat | Candidat preantrenat pentru prototipul geometric și reper pentru compararea estimatoarelor de depth | Permite compararea metodelor de estimare a adâncimii și nu garantează scară metrică |
 | Calibrarea empirică a adâncimii | Analizarea erorii față de distanțe de referință disponibile în datele de evaluare | Ajută la cuantificarea erorilor de scară. Profilurile indoor ale autorilor nu se transferă automat la exterior și nu rezolvă alinierea între cadre |
 | Medie mobilă exponențială și confirmare în cadre consecutive | Stabilizarea unor scoruri de încredere sau decizii de acceptare a observațiilor | Poate reduce fluctuațiile. Netezirea directă a măștilor ori a depth-ului necesită compensarea mișcării și tratarea ocluziilor |
 | Studii de ablație și analiza eșecurilor | Compararea segmentării singure cu variante asistate de muchii/depth, în aceleași condiții | Arată dacă fiecare componentă îmbunătățește efectiv IoU și F1 pe contururi, inclusiv în umbre, reflexii și lumină slabă |
@@ -184,9 +230,10 @@ Contribuția cea mai apropiată de obiectivul final este **legătura dintre segm
 |---|---|
 | Prezentarea abordării și diagrame Mermaid | Documentate |
 | Diagnostic geometric sintetic | Generator de scene GLB și rapoarte glTF existente |
-| Date pentru antrenare | Mapillary Vistas ales; arhivă locală prezentă, încă nevalidată |
+| Date pentru antrenare | Mapillary Vistas ales; utilizarea datelor depinde de validarea arhivei și etichetelor |
 | Segmentare și contururi | CLI pentru inferență preantrenată și export; fără fine-tuning sau scoruri validate pe date reale |
-| Depth, camere și fuziune video | Componente propuse, fără integrare validată |
+| Geometrie dintr-un cadru real | Depth preantrenat, plane și mesh parțial: componente propuse, fără integrare validată |
+| Camere și fuziune între cadre-cheie | Extensie ulterioară, fără integrare validată |
 | Mesh din video real și demonstrație VR | Rezultate urmărite |
 
 Diagnosticul sintetic explorează reproiecția din depth, mascarea și separarea suprafețelor. El nu reprezintă antrenare ML sau validarea reconstrucției din video real. Culorile sale de diagnostic sunt distincte de reprezentarea finală propusă, fără culori sau texturi.
@@ -194,6 +241,10 @@ Diagnosticul sintetic explorează reproiecția din depth, mascarea și separarea
 ## Limite ale abordării
 
 Scara metrică nu este garantată de observațiile monoculare. Erorile de adâncime și de estimare a camerelor se pot acumula, iar reflexiile, lipsa texturii și obiectele în mișcare reduc fiabilitatea reconstrucției.
+
+Un singur cadru oferă o reprezentare parțială, dependentă de estimarea depth. Acoperișurile nevăzute, spatele clădirilor și grosimea lor nu pot fi recuperate fidel doar din contururi. Aspectul unei machete urbane este ținta vizuală; el nu implică recuperarea unui oraș complet dintr-o vedere stradală.
+
+Aproximarea drumului printr-un plan este locală; pantele și schimbările de nivel pot necesita mai multe plane. Constrângerile de verticalitate ale fațadelor necesită o estimare justificată a orientării.
 
 Suprafețele ascunse rămân necunoscute în absența altor observații. Eventualele completări geometrice locale au statut de ipoteză, distinct de geometria observată. Un obstacol observat nu devine spațiu liber prin extrapolarea suprafeței de sub el.
 
