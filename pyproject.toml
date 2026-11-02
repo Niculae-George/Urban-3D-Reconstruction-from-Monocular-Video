@@ -1,0 +1,14 @@
+[project]
+name = "licenta"
+version = "0.1.0"
+description = "Semantic perception for monocular urban reconstruction"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2,<3",
+    "pillow>=11,<13",
+    "torch>=2.6,<3",
+    "transformers>=4.48,<5",
+]
+
+[tool.uv]
+package = false

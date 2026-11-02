@@ -1,0 +1,9 @@
+/docs/
+/.venv/
+/.cache/
+/data/
+/outputs/
+/models/
+__pycache__/
+*.pyc
+.DS_Store
