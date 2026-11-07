@@ -1,11 +1,14 @@
 [project]
 name = "licenta"
 version = "0.1.0"
-description = "Semantic perception for monocular urban reconstruction"
+description = "LiDAR-like 3D reconstruction from monocular video for VR"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "h5py>=3.11,<4",
+    "matplotlib>=3.9,<4",
     "numpy>=2,<3",
     "pillow>=11,<13",
+    "scipy>=1.13,<2",
     "torch>=2.6,<3",
     "transformers>=4.48,<5",
 ]
