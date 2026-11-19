@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "run_id": "example",
+  "units": "relative",
+  "axes": "RDF",
+  "origin": [0, 0, 0],
+  "cell_size": 0.25,
+  "cells": [[-1, 0, 4], [0, 0, 4]],
+  "trajectory": [
+    {"source_id": "frames/0000.png", "center": [0, 0, 0], "timestamp_seconds": 0.0},
+    {"source_id": "frames/0001.png", "center": [0.1, 0, 0], "timestamp_seconds": 0.25}
+  ],
+  "coverage": {"accepted_windows": 1, "total_windows": 2, "accepted_frames": 2, "total_frames": 3}
+}

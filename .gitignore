@@ -1,8 +1,6 @@
 *
 
 !/.gitignore
-!/pyproject.toml
-!/uv.lock
 
 !/scripts/
 !/scripts/**
@@ -10,9 +8,18 @@
 !/tests/
 !/tests/**
 
+!/apps/
+!/apps/da3-desktop/
+!/apps/da3-desktop/Cargo.toml
+!/apps/da3-desktop/Cargo.lock
+!/apps/da3-desktop/package-mac.sh
+!/apps/da3-desktop/src/
+!/apps/da3-desktop/src/**
+
 __pycache__/
 *.pyc
 .DS_Store
 
 *.[mM][dD]
 !/README.md
+!/apps/da3-desktop/README.md
