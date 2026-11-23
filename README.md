@@ -1,8 +1,18 @@
-# DA3 Desktop · 3D reconstruction from RGB video
+# DA3 Desktop · coarse urban 3D mapping from RGB video
 
-DA3 Desktop turns a recorded video from a single RGB camera into an interactive 3D map and an estimated camera trajectory. The user selects a clip on a Mac, a CUDA workstation reconstructs the scene, and Rerun displays the result as gray voxels with an amber camera path. The resulting `scene.rrd` opens locally after the workstation disconnects.
+DA3 Desktop turns a recorded video from a single RGB camera into a standalone gray 3D street mesh (`map.glb`) and an interactive Rerun trajectory/coverage preview (`scene.rrd`). The user selects a clip on a Mac, a CUDA workstation reconstructs the scene, and the resulting `map.glb` and `scene.rrd` open offline on the Mac after the workstation disconnects.
 
-The thesis prototype uses **pretrained Depth Anything 3 Small** to estimate the geometry of short groups of frames. The project implements the rest of the pipeline: sampling a video, joining the groups in one coordinate system, fusing their geometry, and delivering an inspectable recording to the desktop. [DA3 paper](https://arxiv.org/abs/2511.10647) · [Upstream implementation](https://github.com/ByteDance-Seed/Depth-Anything-3)
+The thesis prototype uses **pretrained Depth Anything 3 Small** to estimate the geometry of short overlapping frame windows. The project implements the end-to-end pipeline: timestamped sampling, sky and far-depth filtering, Sim(3) window alignment, TSDF surface extraction with bounded planar regularization, and desktop delivery. [DA3 paper](https://arxiv.org/abs/2511.10647) · [Upstream implementation](https://github.com/ByteDance-Seed/Depth-Anything-3)
+
+## Thesis objective
+
+Build a coarse 3D map of a local outdoor urban area from pedestrian-level RGB video. The map should preserve the relative layout of the ground, façades and large static obstacles along the camera path. The first deliverable is a standalone map of the observed street, saved as a gray triangle mesh in `map.glb`. After export, Rerun can preview that map with the estimated camera trajectory and coverage. The target map excludes people and sky. Background hidden by a person is recovered from other frames where available. A locally constrained patch that remains hidden can be completed generatively and identified separately in the GLB. Ambiguous gaps remain open.
+
+1. **Establish an outdoor baseline.** Run the existing voxel pipeline on a short, continuous clip along a sidewalk or building frontage. Check that the ground, façade and a nearby obstacle have a coherent relative layout and that the camera path follows the recorded route.
+2. **Extract a coarse mesh.** Use the accepted DA3 depth maps and aligned camera poses to fuse surfaces. Compare the mesh against the voxel map from the same clip. Check for doubled walls, false surfaces across openings and loss of large obstacles.
+3. **Extend the mapped area.** Repeat the test on a second outdoor scene, then increase route length and include a turn. Record accepted coverage and inspect where alignment drift begins to distort the map.
+
+The first milestone uses relative units and targets one short urban route. City-scale coverage, metric accuracy, textures, broader scene completion and real-time updates fall outside this milestone. The existing indoor TUM run remains a regression check for the working pipeline.
 
 ## System architecture
 
@@ -10,9 +20,9 @@ The thesis prototype uses **pretrained Depth Anything 3 Small** to estimate the 
 flowchart LR
     subgraph Mac["Mac · desktop client"]
         Video["Original RGB clip"]
-        App["Rust app · choose video and monitor job"]
+        App["Rust app · choose video, monitor job, expose map.glb"]
         Writer["Rerun SDK · write scene.rrd"]
-        Viewer["Rerun viewer · orbit, zoom, reopen offline"]
+        Viewer["Offline GLB viewer & Rerun preview"]
         Video --> App
         Writer --> Viewer
     end
@@ -21,22 +31,22 @@ flowchart LR
         Job["Detached tmux worker · Python"]
         Sample["FFmpeg · timestamped RGB frames"]
         DA3["DA3 Small · depth and cameras per window"]
-        Geometry["Align windows · fuse points · voxelize"]
-        Export["viewer.json · cells, path and coverage"]
+        Geometry["Sky/far-depth mask · align windows · fuse"]
+        Export["TSDF + planar mesh (map.glb) · viewer.json"]
         Job --> Sample --> DA3 --> Geometry --> Export
     end
 
     App -->|"SCP uploads original clip · SSH starts job"| Job
     Job -->|"SSH returns status for the same job ID"| App
-    Export -->|"SCP downloads compact result"| Writer
+    Export -->|"SCP downloads map.glb and viewer.json"| Writer
 ```
 
 | Component | Technology and role |
 | --- | --- |
-| Desktop interface | Rust and eframe/egui display the job stage, elapsed time and coverage. The OS file picker selects the original clip or a saved recording. [Desktop controller](apps/da3-desktop/src/app.rs) |
+| Desktop interface | Rust and eframe/egui display the job stage, elapsed time, coverage, and local `map.glb` path. The OS file picker selects the original clip or a saved recording. [Desktop controller](apps/da3-desktop/src/app.rs) |
 | Job control | System SSH and SCP connect to the workstation. A detached tmux session runs the worker independently of the Mac's SSH connection. [Job controller](apps/da3-desktop/src/job.rs) |
-| Geometry pipeline | Python orchestrates FFmpeg for sampling, PyTorch/CUDA for DA3 inference, NumPy for geometry and alignment, and trimesh for point-cloud exports. [Pipeline entry point](scripts/run_da3_video.py) |
-| Visualization | The Rust Rerun SDK turns the exported cells and camera centers into a recording. Rerun 0.24.1 opens the saved file on the Mac. [Recording writer](apps/da3-desktop/src/scene.rs) |
+| Geometry pipeline | Python orchestrates FFmpeg for sampling, PyTorch/CUDA for DA3 inference, NumPy for sky/far-depth filtering and Sim(3) alignment, and Open3D/trimesh for TSDF meshing and planar regularization. [Pipeline entry point](scripts/run_da3_video.py) · [Mesh exporter](scripts/export_da3_mesh.py) |
+| Visualization | Standalone `map.glb` opens offline in any GLB viewer; the Rust Rerun SDK turns exported cells and camera centers into `scene.rrd`. [Recording writer](apps/da3-desktop/src/scene.rs) |
 
 Both machines use the same Git revision. The workstation runs Python directly from its checkout. The CUDA environment, model weights, source clips and generated recordings live on the machines that use them.
 
@@ -81,31 +91,57 @@ Each inference window has its own spatial reference. The pipeline back-projects 
 
 The fitted transform is checked on every shared image, including the images held out of the fit. The desktop pipeline requires normalized residuals with median at most 0.15 and 90th percentile at most 0.40 on each shared image. Successful transforms compose into the first window's frame. If an overlap exceeds the thresholds, the pipeline can return the connected prefix as a **Partial** result. Missing or invalid geometry and other processing errors can fail the job. [Window alignment](scripts/align_da3.py)
 
-### 4. Fuse the points and build the voxel map
+### 4. Fuse, extract the street mesh, and export
 
-For pixel `(u, v)` with predicted depth `d`, back-projection along its camera ray gives `p_camera = d · K⁻¹ [u, v, 1]ᵀ`, where `K` is the intrinsic matrix. The pipeline uses the estimated camera pose and the accepted window transform to place that point in the common frame. It uses the first accepted occurrence of each sampled image, so overlapping windows do not contribute the same image twice. The same transforms place the estimated camera centers in the map.
+For pixel `(u, v)` with valid depth `d` (excluding top-connected sky and far-tail depths `> 2.5 * frame median`), back-projection along its camera ray gives `p_camera = d · K⁻¹ [u, v, 1]ᵀ`, where `K` is the intrinsic matrix. The pipeline uses the first accepted occurrence of each sampled image, places points and camera centers into the first window's frame, and runs two exports:
 
-The exporter bins fused points into a regular grid with a cell edge of **0.04 relative units**. Each occupied cell becomes one gray cube. The compact `viewer.json` contains cell indices, the ordered camera centers, the grid definition and coverage. The full point cloud, frame predictions and alignment diagnostics remain available on the station. [Point-cloud fusion](scripts/fuse_da3.py) · [Voxel export](scripts/export_da3_voxels.py) · [Viewer data example](tests/fixtures/da3-viewer.json)
+- **Standalone street mesh (`map.glb`):** integrates accepted depth maps into a sparse CPU TSDF volume (with voxel size scaled automatically from the run's median depth `D`), applies bounded local planar regularization to smooth corroborated wall and ground patches while keeping silhouettes and clearances open, and writes a neutral-gray glTF 2.0 binary. [Mesh exporter](scripts/export_da3_mesh.py)
+- **Coarse voxel & trajectory preview (`viewer.json` → `scene.rrd`):** bins fused points into occupied cubes alongside the ordered camera centers and coverage metadata. [Point-cloud fusion](scripts/fuse_da3.py) · [Voxel export](scripts/export_da3_voxels.py) · [Viewer data example](tests/fixtures/da3-viewer.json)
 
 ## How the result reaches the interface
 
-The Rust app polls the station using the saved job ID. The worker writes stage progress to `status.json` and diagnostics to `run.log`. If SSH drops after launch, tmux keeps the worker running. When the connection returns, the app resumes checking the same job. A finished job reports how many sampled frames and windows contributed to the map. A partial result also shows how far the accepted sequence extends.
+The Rust app polls the station using the saved job ID. The worker writes stage progress to `status.json` and diagnostics to `run.log`. If SSH drops after launch, tmux keeps the worker running, and the app resumes checking the same job upon reconnection.
 
-The Mac downloads `viewer.json` and the summary reports, then writes `scene.rrd` locally. **Open result** launches Rerun with that file. The viewer shows gray voxel cells, an amber line through the estimated camera centers, and coverage statistics. It supports orbit and zoom. **Open local recording…** reopens an earlier result with the workstation disconnected. The RGB video remains a separate file.
+When the job finishes (complete or partial), the Mac downloads `map.glb`, `viewer.json`, and summary reports, displays the local `map.glb` path, and writes `scene.rrd` locally. **Open result** launches Rerun with `scene.rrd`, while `map.glb` opens independently in any offline GLB viewer.
 
-## Demonstration and interpretation
+## Current results
 
-The desktop workflow was demonstrated on a six-second RGB clip from TUM RGB-D `freiburg1_xyz`. Reference depth and reference poses were excluded from reconstruction. [TUM RGB-D benchmark](https://cvg.cit.tum.de/data/datasets/rgbd-dataset)
+The pipeline has been validated on two person-free outdoor urban segments from **Spiegelgasse** (Zürich) alongside the indoor **TUM RGB-D `freiburg1_xyz`** regression check, all using RGB-only input without metric depth or reference poses:
 
-| Measured on the demonstration | Result |
-| --- | --- |
-| Accepted samples and windows | 24/24 frames and 4/4 windows |
-| Output geometry | 100,953 occupied cells and 24 estimated camera centers |
-| Station processing time | 18.44 seconds on a GTX 1080 Ti |
-| Recovery | Same job recovered after intentional SSH interruption |
-| Offline use | Saved scene reopened on the Mac with station SSH blocked |
+| Scene | Coverage | Output geometry | Offline & recovery |
+| --- | --- | --- | --- |
+| Outdoor · Spiegelgasse plaza-to-alley (`0–16.78 s`) | `11/14` windows (`68/84` frames, partial prefix) | `map.glb`: `27,255` triangles, `15,219` vertices (`6,970` voxels) | Reopened offline in Blender; `scene.rrd` validated |
+| Outdoor · Spiegelgasse lower alley (`0–9.01 s`) | `6/6` windows (`37/37` frames, full) | `map.glb`: `11,648` triangles, `6,603` vertices (`auto-scale`) | End-to-end `da3-desktop` + SSH disconnect recovery |
+| Indoor regression · TUM `freiburg1_xyz` (`6 s`) | `4/4` windows (`24/24` frames, full) | `100,953` occupied cells, `24` camera centers | Offline Rerun & GLB regression check |
 
-The demonstration shows a coarse desk and nearby objects, with holes and some local surface distortion. Distances and cell size are in relative units because the RGB-only pipeline has no metric calibration. An empty cell can represent missing evidence or occlusion. Full coverage means that all sampled frames contributed, and does not measure geometric accuracy or how much of the physical scene has been seen. The prototype processes recorded clips in batch.
+### Outdoor visual results (person-free Spiegelgasse)
+
+**1. Source landmarks & sky/far-depth filtering:** Top-connected sky and far-tail depth masking (`> 2.5 × median`) preserves sunlit foreground façades while extending accepted alignment past the bench and narrowing alley.
+
+![Spiegelgasse person-free source landmarks](assets/readme/spiegelgasse-source-stills.jpg)
+
+![Sky and far-depth mask diagnostics](assets/readme/spiegelgasse-sky-mask.png)
+
+![Accepted 11-window coarse voxel map and camera trajectory](assets/readme/spiegelgasse-voxels-oblique.png)
+
+**2. Standalone gray `map.glb` & bounded planar regularization:** Comparing the raw TSDF surface against bounded planar regularization shows flatter façades and street ground while keeping the alley passage open and unseen roofs/rears unfabricated.
+
+![Raw TSDF vs planar-regularized mesh comparison](assets/readme/spiegelgasse-mesh-comparison.png)
+
+| Pedestrian view | Elevated oblique view | Overhead plan view |
+| :---: | :---: | :---: |
+| ![Pedestrian view](assets/readme/spiegelgasse-mesh-pedestrian.png) | ![Oblique view](assets/readme/spiegelgasse-mesh-oblique.png) | ![Overhead view](assets/readme/spiegelgasse-mesh-overhead.png) |
+
+**3. Replication on a second street segment (`da3-desktop`):** Running the frozen pipeline settings unchanged on the lower Spiegelgasse alley reproduces a clean, open street canyon end-to-end.
+
+| Second segment · oblique view | Second segment · overhead view |
+| :---: | :---: |
+| ![Lower Spiegelgasse oblique](assets/readme/spiegelgasse-lower-oblique.png) | ![Lower Spiegelgasse overhead](assets/readme/spiegelgasse-lower-overhead.png) |
+
+### Current status & next directions
+
+- **Working today:** Person-free outdoor street segments in relative units, automatic desktop delivery of standalone `map.glb` and `scene.rrd`, and recovery across SSH disconnections. Low/narrow ground obstacles (such as a low bench or stone bollard) still blend coarsely at street-level voxel scales.
+- **Next directions:** Testing on new outdoor locations/cameras, longer routes around street corners, and optional pedestrian masking/background completion (`O8`). Metric scale, textures, live streaming, and VR remain outside the current milestone.
 
 ## Run the application
 

@@ -16,6 +16,10 @@
 !/apps/da3-desktop/src/
 !/apps/da3-desktop/src/**
 
+!/assets/
+!/assets/readme/
+!/assets/readme/**
+
 __pycache__/
 *.pyc
 .DS_Store
