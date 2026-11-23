@@ -23,6 +23,9 @@ def fuse(run_dir, report, output):
     output.mkdir(parents=True, exist_ok=False)
     (output / 'run.json').write_text(json.dumps(manifest, indent=2) + '\n')
     (output / 'alignment.json').write_text(json.dumps(report, indent=2) + '\n')
+    thresholds = report.get('thresholds', {})
+    max_depth_factor = thresholds.get('maximum_depth_median_factor')
+    mask_sky = bool(thresholds.get('sky_mask'))
     records, skipped, clouds, colors, cameras = [], [], [], [], []
     seen = set()
     for index, (entry, item) in enumerate(zip(entries, items)):
@@ -44,7 +47,10 @@ def fuse(run_dir, report, output):
         digest = prediction_hash(source)
         if digest != item.get('prediction_sha256'):
             raise ValueError(f'prediction hash mismatch for window {index}')
-        window = load_window(run_dir, entry)
+        if max_depth_factor is not None or mask_sky:
+            window = load_window(run_dir, entry, max_depth_factor=max_depth_factor, mask_sky=mask_sky)
+        else:
+            window = load_window(run_dir, entry)
         for frame, image in enumerate(entry['images']):
             if image in seen:
                 continue
@@ -79,8 +85,16 @@ def fuse(run_dir, report, output):
     scene.export(output / 'scene.glb')
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     peak_bytes = peak if sys.platform == 'darwin' else peak * 1024
+    validity = 'finite positive depth and confidence'
+    if max_depth_factor is not None or mask_sky:
+        extras = []
+        if max_depth_factor is not None:
+            extras.append(f'depth <= {max_depth_factor} * frame median')
+        if mask_sky:
+            extras.append('exclude top-connected sky')
+        validity = f"{validity}; {', '.join(extras)}"
     result = {'input_run': str(run_dir.resolve()), 'frame_rule': 'first accepted occurrence of each image',
-              'validity': 'finite positive depth and confidence', 'coordinates': 'first window; relative scale',
+              'validity': validity, 'coordinates': 'first window; relative scale',
               'interpretation': 'RGB-derived predictions; no metric scale or independent accuracy',
               'frames': records, 'skipped_windows': skipped,
               'timing_seconds': {'alignment': report.get('elapsed_seconds'), 'fusion_and_frame_export': fusion_seconds,

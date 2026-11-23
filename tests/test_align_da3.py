@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from scripts.align_da3 import align_pair, align_run, fit_similarity
+from scripts.align_da3 import align_pair, align_run, fit_similarity, sky_and_far_mask
 
 
 class AlignDa3Tests(unittest.TestCase):
@@ -93,6 +93,58 @@ class AlignDa3Tests(unittest.TestCase):
                              ['accepted', 'rejected', 'rejected'])
             self.assertNotIn('transform_to_first', report['windows'][2])
             self.assertIn('previous window rejected', report['windows'][2]['reason'])
+
+    def test_sky_and_far_mask_recovers_alignment_without_masking_near_facade(self):
+        depth = np.ones((24, 32), dtype=np.float32)
+        rgb = np.full((24, 32, 3), 90, dtype=np.uint8)
+        # Top-connected overcast sky wedge (depth > 1.35 * med, <= 2.5 * med so tested via sky mask)
+        depth[0:5, 10:20] = 1.9
+        rgb[0:5, 10:20] = (225, 226, 228)
+        # Sunlit bright near facade disconnected from top border (must NOT be masked)
+        depth[10:18, 0:6] = 0.85
+        rgb[10:18, 0:6] = (238, 234, 225)
+        # Far-tail dark alley outlier (> 2.5 * med)
+        depth[8:14, 24:30] = 3.2
+        rgb[8:14, 24:30] = (75, 70, 68)
+
+        sky_mask, far_mask = sky_and_far_mask(depth, rgb, max_depth_factor=2.5, mask_sky=True)
+        self.assertTrue(sky_mask[0:5, 10:20].all())
+        self.assertFalse(sky_mask[10:18, 0:6].any())
+        self.assertTrue(far_mask[8:14, 24:30].all())
+        self.assertFalse(far_mask[10:18, 0:6].any())
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            entries = [{'images': ['a', 'b', 'c'], 'output': 'w0'},
+                       {'images': ['b', 'c', 'd'], 'output': 'w1'}]
+            (root / 'run.json').write_text(json.dumps({'windows': entries}))
+            for i in range(2):
+                (root / f'w{i}/exports/mini_npz').mkdir(parents=True)
+            y, x = np.indices((24, 32))
+            base_d = (1.0 + 0.015 * x + 0.01 * y).astype(np.float32)
+            d0 = np.stack([base_d, base_d, base_d])
+            img = np.full((3, 24, 32, 3), 90, dtype=np.uint8)
+            img[:, 0:5, 8:24] = (225, 225, 230)
+            d0[:, 0:5, 8:24] = 2.5
+            d0[:, 14:20, 22:32] = 4.5
+            k = np.array([[40.0, 0.0, 16.0], [0.0, 40.0, 12.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+            ext = np.tile(np.column_stack((np.eye(3, dtype=np.float32), np.zeros(3, dtype=np.float32))), (3, 1, 1))
+            conf = np.ones_like(d0)
+            np.savez(root / 'w0/exports/mini_npz/results.npz', depth=d0, conf=conf, intrinsics=np.tile(k, (3, 1, 1)), extrinsics=ext, image=img)
+
+            d1 = d0.copy()
+            # Corrupt shared frames in top-connected sky and far-tail regions (> 18% of pixels)
+            d1[:, 0:5, 8:24] *= 4.0
+            d1[:, 14:20, 22:32] *= 6.0
+            np.savez(root / 'w1/exports/mini_npz/results.npz', depth=d1, conf=conf, intrinsics=np.tile(k, (3, 1, 1)), extrinsics=ext, image=img)
+
+            raw_report = align_run(root, max_median_error=0.05, max_p90_error=0.05)
+            self.assertEqual(raw_report['status'], 'failed')
+            filtered_report = align_run(root, max_median_error=0.05, max_p90_error=0.05, max_depth_factor=2.5, mask_sky=True)
+            self.assertEqual(filtered_report['status'], 'ok')
+            self.assertEqual(filtered_report['thresholds']['maximum_depth_median_factor'], 2.5)
+            self.assertGreater(filtered_report['windows'][0]['masked_sky_pixels'], 0)
+            self.assertGreater(filtered_report['windows'][0]['masked_far_pixels'], 0)
 
 
 if __name__ == '__main__':

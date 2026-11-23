@@ -18,7 +18,12 @@ PROCESS_RES = 350
 REFERENCE_VIEW = 'saddle_balanced'
 MAX_MEDIAN_ERROR = 0.15
 MAX_P90_ERROR = 0.4
+MAX_DEPTH_FACTOR = 2.5
+MASK_SKY = True
 CELL_SIZE = 0.04
+MESH_PYTHON = SCRIPTS.parent / '.venv-mesh/bin/python'
+VOXEL_SIZE_OVER_D = 0.02 / 0.3791218250989914
+SIMPLIFY_PLANES = True
 
 
 def timestamp():
@@ -65,6 +70,7 @@ def run(run_dir, run_id):
     alignment = run_dir / 'alignment.json'
     fusion = run_dir / 'fusion'
     viewer = run_dir / 'viewer.json'
+    mesh_dir = run_dir / 'mesh'
     status_file = run_dir / 'status.json'
     started_at = timestamp()
     start = time.monotonic()
@@ -82,7 +88,11 @@ def run(run_dir, run_id):
         'ref_view_strategy': REFERENCE_VIEW,
         'max_median_error': MAX_MEDIAN_ERROR,
         'max_p90_error': MAX_P90_ERROR,
+        'max_depth_median_factor': MAX_DEPTH_FACTOR,
+        'mask_sky': MASK_SKY,
         'cell_size': CELL_SIZE,
+        'voxel_size_over_d': VOXEL_SIZE_OVER_D,
+        'simplify_planes': SIMPLIFY_PLANES,
         'units': 'relative',
     }
     # The exclusive settings file also prevents another worker from reusing this run.
@@ -105,13 +115,14 @@ def run(run_dir, run_id):
         temp.write_text(json.dumps(status, indent=2) + '\n')
         temp.replace(status_file)
 
-    def step(name, script, *args, allow_rejection=False):
+    def step(name, script, *args, allow_rejection=False, python_exe=None):
         nonlocal stage
         stage = name
         write_status('running')
         log(f'Starting {stage}')
         step_start = time.monotonic()
-        command = [sys.executable, '-u', str(SCRIPTS / script), *map(str, args)]
+        exe = str(python_exe) if python_exe is not None else sys.executable
+        command = [exe, '-u', str(SCRIPTS / script), *map(str, args)]
         result = subprocess.run(command, stderr=subprocess.PIPE, text=True, errors='replace')
         if result.stderr:
             print(result.stderr, end='', file=sys.stderr, flush=True)
@@ -141,6 +152,8 @@ def run(run_dir, run_id):
 
         returncode = step('align', 'align_da3.py', reconstruction, '--output', alignment,
                           '--max-median-error', MAX_MEDIAN_ERROR, '--max-p90-error', MAX_P90_ERROR,
+                          '--max-depth-factor', MAX_DEPTH_FACTOR,
+                          *(('--mask-sky',) if MASK_SKY else ()),
                           allow_rejection=True)
         if not alignment.is_file():
             raise RuntimeError(f'alignment exited with code {returncode} without an acceptance report')
@@ -151,6 +164,13 @@ def run(run_dir, run_id):
         step('fuse', 'fuse_da3.py', reconstruction, alignment, '--output-dir', fusion)
         step('export', 'export_da3_voxels.py', fusion, '--output', viewer,
              '--run-id', run_id, '--cell-size', CELL_SIZE, '--frames-json', frames_json)
+        mesh_python = MESH_PYTHON if MESH_PYTHON.is_file() else sys.executable
+        step('mesh', 'export_da3_mesh.py', run_dir, '--output-dir', mesh_dir,
+             '--auto-scale', '--voxel-size-over-d', VOXEL_SIZE_OVER_D,
+             *(('--simplify-planes',) if SIMPLIFY_PLANES else ()),
+             '--run-id', run_id, python_exe=mesh_python)
+        if not (mesh_dir / 'map.glb').is_file() or not (mesh_dir / 'mesh-report.json').is_file():
+            raise RuntimeError('mesh stage did not publish map.glb and mesh-report.json')
         coverage = read_json(viewer)['coverage']
         partial = (coverage['accepted_windows'] < coverage['total_windows']
                    or coverage['accepted_frames'] < coverage['total_frames'])

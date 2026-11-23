@@ -29,6 +29,7 @@ struct Desktop {
     run_id: Option<String>,
     updates: Option<Receiver<Update>>,
     recording: Option<PathBuf>,
+    map_glb: Option<PathBuf>,
     status: String,
     error: Option<String>,
     dialog: Option<(Picker, FileSelection)>,
@@ -42,6 +43,7 @@ impl Desktop {
             run_id: None,
             updates: None,
             recording: None,
+            map_glb: None,
             status: "Select an RGB video to reconstruct.".into(),
             error: None,
             dialog: None,
@@ -60,6 +62,7 @@ impl Desktop {
     fn start(&mut self, job: Job) {
         self.run_id = Some(job.id.clone());
         self.recording = None;
+        self.map_glb = None;
         self.status = "Checking job…".into();
         self.error = None;
 
@@ -83,7 +86,11 @@ impl Desktop {
                 Ok(Update::Finished(result)) => {
                     self.updates = None;
                     match result {
-                        Ok(recording) => self.recording = Some(recording),
+                        Ok(result_path) => {
+                            let folder = result_path.parent().unwrap_or(&result_path);
+                            self.map_glb = Some(folder.join("map.glb")).filter(|p| p.is_file());
+                            self.recording = Some(folder.join("scene.rrd")).filter(|p| p.is_file());
+                        }
                         Err(error) => {
                             self.status = "Job needs attention.".into();
                             self.error = Some(error.to_string());
@@ -187,6 +194,11 @@ impl eframe::App for Desktop {
                 if let Some(id) = &self.run_id {
                     ui.weak(format!("Job {id}"));
                 }
+                if let Some(glb) = &self.map_glb {
+                    ui.add_space(6.0);
+                    ui.strong("Standalone street map (map.glb)");
+                    ui.add(egui::Label::new(glb.display().to_string()).selectable(true));
+                }
                 if let Some(error) = &self.error {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
@@ -219,8 +231,8 @@ impl eframe::App for Desktop {
 pub fn launch() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([660.0, 360.0])
-            .with_min_inner_size([540.0, 340.0]),
+            .with_inner_size([660.0, 400.0])
+            .with_min_inner_size([540.0, 380.0]),
         ..Default::default()
     };
     eframe::run_native("DA3", options, Box::new(|_| Ok(Box::new(Desktop::new()))))

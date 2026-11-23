@@ -30,9 +30,11 @@ owns_run() {
 const PROBE: &str = r#"
 check_runtime() {
     if [ ! -r "$runtime" ] || [ ! -x "$project/.venv-da3/bin/python" ] ||
+       [ ! -x "$project/.venv-mesh/bin/python" ] ||
+       [ ! -r "$project/scripts/export_da3_mesh.py" ] ||
        [ ! -r "$project/models/pretrained/depth-anything-3-small/model.safetensors" ] ||
        ! command -v tmux >/dev/null; then
-        echo 'Station requires the DA3 desktop runtime, .venv-da3, DA3 Small weights and tmux.' >&2
+        echo 'Station requires the DA3 desktop runtime, .venv-da3, .venv-mesh, DA3 Small weights and tmux.' >&2
         exit 4
     fi
 }
@@ -91,7 +93,7 @@ tmux new-session -d -s "$id" -c "$project" /bin/sh -c '
 
 const LIST_REPORTS: &str = r#"
 owns_run
-for report in alignment.json fusion/summary.json run.log; do
+for report in alignment.json fusion/summary.json mesh/mesh-report.json run.log; do
     if [ -f "$run/$report" ]; then printf '%s\n' "$report"; fi
 done
 "#;
@@ -214,21 +216,35 @@ impl Job {
     }
 
     pub fn run(&self, mut progress: impl FnMut(String)) -> Result<PathBuf> {
+        let map_glb = self.folder.join("map.glb");
         let recording = self.folder.join("scene.rrd");
-        if recording.is_file() {
+        if map_glb.is_file() || recording.is_file() {
+            if !recording.is_file() && self.folder.join("viewer.json").is_file() {
+                let _ = scene::save(&self.folder.join("viewer.json"), &recording);
+            }
             let coverage = File::open(self.folder.join("status.json"))
                 .ok()
                 .and_then(|file| serde_json::from_reader::<_, Status>(file).ok())
                 .filter(|status| status.run_id == self.id)
                 .and_then(|status| status.coverage);
             progress(ready_label(coverage.as_ref()));
-            return Ok(recording);
+            return Ok(if recording.is_file() {
+                recording
+            } else {
+                map_glb
+            });
         }
 
         let mut missing_session = 0;
         loop {
             match self.advance(&recording, &mut progress, &mut missing_session) {
-                Ok(true) => return Ok(recording),
+                Ok(true) => {
+                    return Ok(if recording.is_file() {
+                        recording
+                    } else {
+                        map_glb
+                    });
+                }
                 Ok(false) => (),
                 Err(error) if error.is::<Disconnected>() => {
                     missing_session = 0;
@@ -345,10 +361,13 @@ impl Job {
         self.download("alignment.json", "alignment.json")?;
         self.download("fusion/summary.json", "summary.json")?;
         self.download("viewer.json", "viewer.json")?;
+        self.download("mesh/map.glb", "map.glb")?;
+        self.download("mesh/mesh-report.json", "mesh-report.json")?;
         if !recording.is_file() {
             progress("Saving local Rerun recording…".into());
             if let Err(error) = scene::save(&self.folder.join("viewer.json"), recording)
                 && !recording.is_file()
+                && !self.folder.join("map.glb").is_file()
             {
                 return Err(error);
             }
@@ -362,6 +381,7 @@ impl Job {
         for (remote, local) in [
             ("alignment.json", "alignment.json"),
             ("fusion/summary.json", "summary.json"),
+            ("mesh/mesh-report.json", "mesh-report.json"),
             ("run.log", "run.log"),
         ] {
             if available.lines().any(|name| name == remote) {
@@ -494,6 +514,7 @@ fn stage_label(stage: &str) -> &str {
         "align" => "Aligning overlapping windows",
         "fuse" => "Fusing the 3D scene",
         "export" => "Exporting occupied voxels",
+        "mesh" => "Extracting 3D street mesh",
         other => other,
     }
 }
@@ -523,6 +544,42 @@ mod tests {
         assert_eq!(restored.source, original.source);
         assert_eq!(restored.folder, original.folder);
         assert_eq!(restored.owner, original.owner);
+        Ok(())
+    }
+
+    #[test]
+    fn exposes_saved_glb_and_regenerates_preview_offline() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let source = temporary.path().join("street.mp4");
+        File::create(&source)?;
+        let jobs = temporary.path().join("runs");
+        let job = Job::create(&jobs, source)?;
+
+        fs::write(
+            job.folder.join("viewer.json"),
+            include_str!("../../../tests/fixtures/da3-viewer.json"),
+        )?;
+        let status = serde_json::json!({
+            "run_id": job.id,
+            "state": "partial",
+            "stage": "done",
+            "elapsed_seconds": 12.5,
+            "coverage": {
+                "accepted_windows": 1,
+                "total_windows": 2,
+                "accepted_frames": 2,
+                "total_frames": 3
+            }
+        });
+        fs::write(job.folder.join("status.json"), serde_json::to_vec(&status)?)?;
+        fs::write(job.folder.join("map.glb"), b"glTF")?;
+
+        let mut progress = Vec::new();
+        let output = job.run(|message| progress.push(message))?;
+        assert!(job.folder.join("map.glb").is_file());
+        assert!(job.folder.join("scene.rrd").is_file());
+        assert_eq!(output, job.folder.join("scene.rrd"));
+        assert!(progress.last().is_some_and(|label| label.contains("Partial")));
         Ok(())
     }
 }
