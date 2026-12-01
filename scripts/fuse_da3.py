@@ -13,7 +13,18 @@ import trimesh
 from align_da3 import load_window, points, prediction_hash
 
 
-def fuse(run_dir, report, output):
+def _resolve_masks_dir(run_dir: Path, thresholds: dict, explicit: Path | None) -> Path | None:
+    if explicit is not None:
+        return Path(explicit)
+    if not thresholds.get('dynamic_mask'):
+        return None
+    for cand in (run_dir.parent / 'masks', run_dir / 'masks', Path(thresholds.get('masks_dir', ''))):
+        if cand and (cand / 'masks.json').is_file():
+            return cand
+    raise FileNotFoundError('dynamic_mask enabled in alignment.json but masks/masks.json not found')
+
+
+def fuse(run_dir, report, output, masks_dir=None, max_preview_points=None):
     start = time.perf_counter()
     manifest = json.loads((run_dir / 'run.json').read_text())
     entries = manifest.get('windows', manifest.get('pairs', []))
@@ -26,8 +37,15 @@ def fuse(run_dir, report, output):
     thresholds = report.get('thresholds', {})
     max_depth_factor = thresholds.get('maximum_depth_median_factor')
     mask_sky = bool(thresholds.get('sky_mask'))
+    resolved_masks_dir = _resolve_masks_dir(run_dir, thresholds, masks_dir)
     records, skipped, clouds, colors, cameras = [], [], [], [], []
     seen = set()
+    accepted_win_count = max(1, sum(1 for item in items if item.get('status') == 'accepted'))
+    per_frame_budget = (
+        max(500, int(max_preview_points) // max(1, accepted_win_count * 5))
+        if max_preview_points is not None and int(max_preview_points) > 0
+        else None
+    )
     for index, (entry, item) in enumerate(zip(entries, items)):
         if item['index'] != index or item['images'] != entry['images']:
             raise ValueError('alignment report does not match window manifest')
@@ -47,8 +65,14 @@ def fuse(run_dir, report, output):
         digest = prediction_hash(source)
         if digest != item.get('prediction_sha256'):
             raise ValueError(f'prediction hash mismatch for window {index}')
-        if max_depth_factor is not None or mask_sky:
-            window = load_window(run_dir, entry, max_depth_factor=max_depth_factor, mask_sky=mask_sky)
+        if resolved_masks_dir is not None or max_depth_factor is not None or mask_sky:
+            window = load_window(
+                run_dir, entry,
+                max_depth_factor=max_depth_factor,
+                mask_sky=mask_sky,
+                masks_dir=resolved_masks_dir,
+                mask_kind='fusion_exclude',
+            )
         else:
             window = load_window(run_dir, entry)
         for frame, image in enumerate(entry['images']):
@@ -67,15 +91,24 @@ def fuse(run_dir, report, output):
             records.append({'image': image, 'window': index, 'frame': frame, 'points': len(xyz),
                             'prediction': str(source.resolve()), 'prediction_sha256': digest,
                             'data': filename, 'camera_center': camera.tolist()})
-            clouds.append(xyz)
-            colors.append(rgb)
+            if per_frame_budget is not None and len(xyz) > per_frame_budget:
+                step = max(1, len(xyz) // per_frame_budget)
+                clouds.append(xyz[::step][:per_frame_budget])
+                colors.append(rgb[::step][:per_frame_budget])
+            else:
+                clouds.append(xyz)
+                colors.append(rgb)
             cameras.append(camera)
     if not records:
         raise ValueError('no accepted transformed frames to fuse')
     fusion_seconds = time.perf_counter() - start
     export_start = time.perf_counter()
-    xyz = np.concatenate(clouds)
-    rgb = np.concatenate(colors)
+    non_empty_clouds = [c for c in clouds if len(c) > 0]
+    non_empty_colors = [c for c in colors if len(c) > 0]
+    if not non_empty_clouds:
+        raise ValueError('no valid points left after masking')
+    xyz = np.concatenate(non_empty_clouds)
+    rgb = np.concatenate(non_empty_colors)
     cloud = trimesh.points.PointCloud(xyz, colors=rgb)
     cloud.export(output / 'cloud.ply')
     scene = trimesh.Scene()
@@ -86,8 +119,10 @@ def fuse(run_dir, report, output):
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     peak_bytes = peak if sys.platform == 'darwin' else peak * 1024
     validity = 'finite positive depth and confidence'
-    if max_depth_factor is not None or mask_sky:
+    if resolved_masks_dir is not None or max_depth_factor is not None or mask_sky:
         extras = []
+        if resolved_masks_dir is not None:
+            extras.append('exclude dynamic people and moving vehicles')
         if max_depth_factor is not None:
             extras.append(f'depth <= {max_depth_factor} * frame median')
         if mask_sky:
@@ -109,8 +144,11 @@ def main():
     parser.add_argument('run_dir', type=Path)
     parser.add_argument('report', type=Path)
     parser.add_argument('--output-dir', type=Path, required=True)
+    parser.add_argument('--masks-dir', type=Path, default=None)
+    parser.add_argument('--max-preview-points', type=int, default=None)
     args = parser.parse_args()
-    fuse(args.run_dir, json.loads(args.report.read_text()), args.output_dir)
+    fuse(args.run_dir, json.loads(args.report.read_text()), args.output_dir,
+         masks_dir=args.masks_dir, max_preview_points=args.max_preview_points)
 
 
 if __name__ == '__main__':

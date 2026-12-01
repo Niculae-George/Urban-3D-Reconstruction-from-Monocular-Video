@@ -17,6 +17,8 @@ def main():
     parser.add_argument("--process-res", type=int, default=504, help="DA3 processing resolution, minimum 14 (default: 504)")
     parser.add_argument("--ref-view-strategy", choices=("middle", "saddle_balanced"), default="middle",
                         help="DA3 reference-view selection strategy (default: middle)")
+    parser.add_argument("--skip-window-glb", action="store_true",
+                        help="Skip per-window debug GLB export to save disk and time on long clips")
     args = parser.parse_args()
 
     if args.images_json:
@@ -81,7 +83,8 @@ def main():
         arrays.update({name: value for name in ("conf", "intrinsics", "extrinsics")
                        if (value := getattr(prediction, name)) is not None})
         np.savez_compressed(raw_dir / "results.npz", **arrays)
-        export_to_glb(prediction, export_dir=str(pair_dir))
+        if not args.skip_window_glb:
+            export_to_glb(prediction, export_dir=str(pair_dir))
         del prediction, arrays
         torch.cuda.synchronize()
         allocated = torch.cuda.max_memory_allocated()

@@ -146,6 +146,88 @@ class AlignDa3Tests(unittest.TestCase):
             self.assertGreater(filtered_report['windows'][0]['masked_sky_pixels'], 0)
             self.assertGreater(filtered_report['windows'][0]['masked_far_pixels'], 0)
 
+    def test_robust_ransac_alignment_tolerates_edge_tail_outliers_and_rejects_half_corrupted_frame(self):
+        rng = np.random.default_rng(7)
+        h, w = 24, 32
+        y, x = np.indices((h, w))
+        base_d = (1.2 + 0.02 * x + 0.015 * y).astype(np.float32)
+        d0 = np.stack([base_d, base_d, base_d])
+        k = np.array([[40.0, 0.0, 16.0], [0.0, 40.0, 12.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+        ext = np.tile(np.column_stack((np.eye(3, dtype=np.float32), np.zeros(3, dtype=np.float32))), (3, 1, 1))
+        img = rng.integers(30, 180, size=(3, h, w, 3), dtype=np.uint8)
+        conf = np.ones_like(d0)
+        first = {'depth': d0, 'conf': conf, 'intrinsics': np.tile(k, (3, 1, 1)), 'extrinsics': ext, 'image': img}
+
+        # 12% tail outlier on held-out frame (p90 in (0.40, 0.60], inlier_ratio > 0.85, median < 0.05) -> robust accepts
+        second = {k_: v.copy() for k_, v in first.items()}
+        second['depth'][:, 0:3, :] *= 1.12  # 3/24 = 12.5% edge outlier
+        _, diag, accepted = align_pair(
+            first, second, [(0, 0, 'a'), (1, 1, 'b'), (2, 2, 'c')],
+            max_median_error=0.15, max_p90_error=0.40, robust=True,
+        )
+        self.assertTrue(accepted)
+        self.assertGreater(diag[2]['inlier_ratio'], 0.85)
+        self.assertLess(diag[2]['median_normalized_error'], 0.05)
+
+        # 50% corrupted held-out frame -> robust must still reject
+        bad = {k_: v.copy() for k_, v in first.items()}
+        bad['depth'][2, :, 16:] *= 3.5
+        _, _, bad_accepted = align_pair(
+            first, bad, [(0, 0, 'a'), (1, 1, 'b'), (2, 2, 'c')],
+            max_median_error=0.15, max_p90_error=0.40, robust=True,
+        )
+        self.assertFalse(bad_accepted)
+
+    def test_robust_align_run_bridges_single_corrupted_window_and_picks_longest_segment(self):
+        h, w = 24, 32
+        y, x = np.indices((h, w))
+        base_d = (1.2 + 0.02 * x + 0.015 * y).astype(np.float32)
+        k = np.array([[40.0, 0.0, 16.0], [0.0, 40.0, 12.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+        ext = np.tile(np.column_stack((np.eye(3, dtype=np.float32), np.zeros(3, dtype=np.float32))), (4, 1, 1))
+        img = np.full((4, h, w, 3), 100, dtype=np.uint8)
+        conf = np.ones((4, h, w), dtype=np.float32)
+        d_good = np.stack([base_d] * 4)
+
+        # Case A: w0 -> (corrupted w1) -> w2 bridged over w1
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            entries = [
+                {'images': ['a', 'b', 'c', 'd'], 'output': 'w0'},
+                {'images': ['b', 'c', 'd', 'e'], 'output': 'w1'},
+                {'images': ['c', 'd', 'e', 'f'], 'output': 'w2'},
+            ]
+            (root / 'run.json').write_text(json.dumps({'windows': entries}))
+            for i in range(3):
+                (root / f'w{i}/exports/mini_npz').mkdir(parents=True)
+            np.savez(root / 'w0/exports/mini_npz/results.npz', depth=d_good, conf=conf, intrinsics=np.tile(k, (4, 1, 1)), extrinsics=ext, image=img)
+            d_bad = d_good.copy()
+            d_bad[:, :, 16:] *= 4.0
+            np.savez(root / 'w1/exports/mini_npz/results.npz', depth=d_bad, conf=conf, intrinsics=np.tile(k, (4, 1, 1)), extrinsics=ext, image=img)
+            np.savez(root / 'w2/exports/mini_npz/results.npz', depth=d_good, conf=conf, intrinsics=np.tile(k, (4, 1, 1)), extrinsics=ext, image=img)
+
+            report = align_run(root, max_median_error=0.15, max_p90_error=0.40, robust=True)
+            self.assertEqual(report['selected_segment']['accepted_windows'], [0, 2])
+            self.assertEqual(report['windows'][2]['bridged_from'], 0)
+            self.assertEqual(report['windows'][1]['reason'], 'bridged over single failed window')
+
+        # Case B: w0 alone, disconnected gap, then longer chain w1 -> w2 -> w3
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            entries = [
+                {'images': ['a', 'b', 'c', 'd'], 'output': 'w0'},
+                {'images': ['x', 'y', 'z', 'u'], 'output': 'w1'},
+                {'images': ['y', 'z', 'u', 'v'], 'output': 'w2'},
+                {'images': ['z', 'u', 'v', 'w'], 'output': 'w3'},
+            ]
+            (root / 'run.json').write_text(json.dumps({'windows': entries}))
+            for i in range(4):
+                (root / f'w{i}/exports/mini_npz').mkdir(parents=True)
+                np.savez(root / f'w{i}/exports/mini_npz/results.npz', depth=d_good, conf=conf, intrinsics=np.tile(k, (4, 1, 1)), extrinsics=ext, image=img)
+            report = align_run(root, max_median_error=0.15, max_p90_error=0.40, robust=True)
+            self.assertEqual(report['selected_segment']['root_window'], 1)
+            self.assertEqual(report['selected_segment']['accepted_windows'], [1, 2, 3])
+            self.assertEqual(report['windows'][0]['status'], 'rejected')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -511,7 +511,9 @@ fn stage_label(stage: &str) -> &str {
     match stage {
         "prepare" => "Sampling video frames",
         "reconstruct" => "Running DA3 inference",
+        "mask" => "Segmenting dynamic objects",
         "align" => "Aligning overlapping windows",
+        "classify_motion" => "Classifying moving vehicles",
         "fuse" => "Fusing the 3D scene",
         "export" => "Exporting occupied voxels",
         "mesh" => "Extracting 3D street mesh",

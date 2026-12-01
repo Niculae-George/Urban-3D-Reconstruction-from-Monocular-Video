@@ -919,6 +919,60 @@ class ExportMeshGLBTests(unittest.TestCase):
             self.assertAlmostEqual(report['scale_selection']['band_to_voxel_ratio'], 3.0, places=3)
             self.assertTrue((out_dir / 'map.glb').is_file())
 
+    def test_reads_robust_selected_segment_and_rejects_unbridged_gap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_dir = root / 'run-seg'
+            input_dir = run_dir / 'input'
+            fusion_dir = run_dir / 'fusion'
+            input_dir.mkdir(parents=True)
+            fusion_dir.mkdir(parents=True)
+
+            d = np.ones((3, 4, 4), dtype=np.float32) * 2.0
+            c = np.ones((3, 4, 4), dtype=np.float32)
+            sha0 = _write_npz(input_dir / 'window_0000/exports/mini_npz/results.npz', d, c)
+            sha1 = _write_npz(input_dir / 'window_0001/exports/mini_npz/results.npz', d, c)
+            sha2 = _write_npz(input_dir / 'window_0002/exports/mini_npz/results.npz', d, c)
+            ident = np.eye(4).tolist()
+
+            (input_dir / 'run.json').write_text(json.dumps({
+                'windows': [
+                    {'output': 'out/window_0000', 'images': ['x0', 'x1', 'x2']},
+                    {'output': 'out/window_0001', 'images': ['a', 'b', 'c']},
+                    {'output': 'out/window_0002', 'images': ['b', 'c', 'd']},
+                ]
+            }))
+            (run_dir / 'alignment.json').write_text(json.dumps({
+                'status': 'failed',
+                'selected_segment': {'root_window': 1, 'accepted_windows': [1, 2], 'bridged_windows': {}},
+                'windows': [
+                    {'index': 0, 'images': ['x0', 'x1', 'x2'], 'status': 'rejected', 'reason': 'outside'},
+                    {'index': 1, 'images': ['a', 'b', 'c'], 'status': 'accepted', 'prediction_sha256': sha1, 'transform_to_first': ident, 'scale_to_first': 1.0},
+                    {'index': 2, 'images': ['b', 'c', 'd'], 'status': 'accepted', 'prediction_sha256': sha2, 'transform_to_first': ident, 'scale_to_first': 1.0},
+                ],
+            }))
+            (fusion_dir / 'summary.json').write_text(json.dumps({
+                'frames': [
+                    {'image': 'a', 'window': 1, 'frame': 0, 'prediction_sha256': sha1},
+                    {'image': 'b', 'window': 1, 'frame': 1, 'prediction_sha256': sha1},
+                    {'image': 'c', 'window': 1, 'frame': 2, 'prediction_sha256': sha1},
+                    {'image': 'd', 'window': 2, 'frame': 2, 'prediction_sha256': sha2},
+                ],
+                'skipped_windows': [{'index': 0, 'status': 'rejected', 'reason': 'outside'}],
+            }))
+            plan = read_accepted_frames(run_dir)
+            self.assertEqual(plan.accepted_windows, 2)
+            self.assertEqual(plan.accepted_frames, 4)
+
+            # Reject if consecutive accepted windows share < 2 frames
+            bad_align = json.loads((run_dir / 'alignment.json').read_text())
+            bad_align['selected_segment'] = {'root_window': 0, 'accepted_windows': [0, 2], 'bridged_windows': {}}
+            bad_align['windows'][0] = {'index': 0, 'images': ['x0', 'x1', 'x2'], 'status': 'accepted', 'prediction_sha256': sha0, 'transform_to_first': ident, 'scale_to_first': 1.0}
+            bad_align['windows'][1] = {'index': 1, 'images': ['a', 'b', 'c'], 'status': 'rejected', 'reason': 'bad'}
+            (run_dir / 'alignment.json').write_text(json.dumps(bad_align))
+            with self.assertRaisesRegex(ValueError, 'share fewer than 2 images'):
+                read_accepted_frames(run_dir)
+
 
 if __name__ == '__main__':
     unittest.main()

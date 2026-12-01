@@ -18,9 +18,11 @@ from pathlib import Path
 import numpy as np
 
 try:
-    from scripts.align_da3 import sky_and_far_mask
+    from scripts.align_da3 import sky_and_far_mask, smooth_depth_mask
+    from scripts.mask_da3 import load_frame_mask
 except ImportError:
-    from align_da3 import sky_and_far_mask
+    from align_da3 import sky_and_far_mask, smooth_depth_mask
+    from mask_da3 import load_frame_mask
 
 DISPLAY_BASIS_RDF_TO_YUP = np.diag([1.0, -1.0, -1.0])
 DISPLAY_TRANSFORM_4X4 = np.diag([1.0, -1.0, -1.0, 1.0])
@@ -55,6 +57,7 @@ class AcceptedFrameData:
     extrinsics: np.ndarray
     valid_pixels: int
     dropped_pixels: int
+    conf: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -98,6 +101,8 @@ class ExtractedSurface:
     normals_rdf: np.ndarray
     raw_vertex_count: int
     raw_triangle_count: int
+    removed_floater_triangles: int = 0
+    removed_floater_clusters: int = 0
 
 
 @dataclass(frozen=True)
@@ -136,6 +141,7 @@ class AcceptedRunPlan:
     source_end_timestamp_seconds: float | None = None
     max_depth_median_factor: float | None = None
     mask_sky: bool = False
+    masks_dir: Path | None = None
 
 
 def prediction_hash(path: Path) -> str:
@@ -245,6 +251,35 @@ def read_accepted_frames(run_dir: Path, run_id: str | None = None) -> AcceptedRu
     accepted_windows = 0
     prefix_ended = False
     window_hashes: dict[int, str] = {}
+    selected_segment = alignment.get('selected_segment')
+    if selected_segment is not None:
+        if not isinstance(selected_segment, dict):
+            raise ValueError('selected_segment must be an object')
+        expected_accepted = selected_segment.get('accepted_windows')
+        if (not isinstance(expected_accepted, list) or not expected_accepted
+                or not all(isinstance(idx, int) for idx in expected_accepted)
+                or any(expected_accepted[k] >= expected_accepted[k + 1] for k in range(len(expected_accepted) - 1))):
+            raise ValueError('selected_segment.accepted_windows must be a strictly increasing nonempty list')
+        if expected_accepted[0] != selected_segment.get('root_window'):
+            raise ValueError('selected_segment.root_window disagrees with first accepted window')
+        actual_accepted = [w.get('index') for w in align_windows if w.get('status') == 'accepted']
+        if actual_accepted != expected_accepted:
+            raise ValueError('selected_segment.accepted_windows disagrees with accepted windows in alignment.json')
+        for k in range(1, len(expected_accepted)):
+            prev_w, curr_w = expected_accepted[k - 1], expected_accepted[k]
+            is_feature_bridged = (
+                align_windows[curr_w].get('feature_bridged_from') == prev_w
+                and isinstance(align_windows[curr_w].get('feature_bridge'), dict)
+            )
+            if not is_feature_bridged:
+                shared_imgs = set(entries[prev_w]['images']) & set(entries[curr_w]['images'])
+                if len(shared_imgs) < 2:
+                    raise ValueError(f'selected_segment windows {prev_w} and {curr_w} share fewer than 2 images')
+                if curr_w > prev_w + 1 and align_windows[curr_w].get('bridged_from') != prev_w:
+                    raise ValueError(f'accepted window {curr_w} missing bridged_from={prev_w} after gap')
+        accepted_segment_set = set(expected_accepted)
+    else:
+        accepted_segment_set = None
 
     for index, (entry, align_item) in enumerate(zip(entries, align_windows)):
         images = entry.get('images')
@@ -262,11 +297,14 @@ def read_accepted_frames(run_dir: Path, run_id: str | None = None) -> AcceptedRu
 
         status = align_item.get('status')
         if status == 'accepted':
-            if prefix_ended:
+            if accepted_segment_set is None and prefix_ended:
                 raise ValueError(f'non-contiguous accepted window prefix at window {index}')
             if 'transform_to_first' not in align_item:
                 raise ValueError(f'accepted window {index} is missing transform_to_first')
             transform, scale = _validate_similarity_transform(align_item['transform_to_first'], index)
+            if selected_segment is not None and index == selected_segment.get('root_window'):
+                if not np.allclose(transform, np.eye(4), atol=1e-6):
+                    raise ValueError(f'root window {index} transform_to_first must be identity')
             if 'scale_to_first' in align_item and not np.isclose(align_item['scale_to_first'], scale, rtol=1e-4, atol=1e-6):
                 raise ValueError(f'scale_to_first disagrees with transform determinant for window {index}')
             archive = _resolve_window_archive(input_dir, entry, index)
@@ -359,6 +397,14 @@ def read_accepted_frames(run_dir: Path, run_id: str | None = None) -> AcceptedRu
     raw_factor = thresholds.get('maximum_depth_median_factor')
     max_depth_median_factor = float(raw_factor) if raw_factor is not None else None
     mask_sky = bool(thresholds.get('sky_mask'))
+    masks_dir: Path | None = None
+    if thresholds.get('dynamic_mask'):
+        for cand in (run_dir / 'masks', Path(thresholds.get('masks_dir', ''))):
+            if cand and (cand / 'masks.json').is_file():
+                masks_dir = cand
+                break
+        if masks_dir is None:
+            raise FileNotFoundError('dynamic_mask enabled in alignment.json but masks/masks.json not found')
 
     return AcceptedRunPlan(
         run_dir=run_dir,
@@ -376,6 +422,7 @@ def read_accepted_frames(run_dir: Path, run_id: str | None = None) -> AcceptedRu
         source_end_timestamp_seconds=source_end_ts,
         max_depth_median_factor=max_depth_median_factor,
         mask_sky=mask_sky,
+        masks_dir=masks_dir,
     )
 
 
@@ -448,20 +495,27 @@ def iter_accepted_frames(plan: AcceptedRunPlan):
                 )
                 raw_depth = depth_all[f_idx]
                 raw_conf = conf_all[f_idx]
-                valid = np.isfinite(raw_depth) & (raw_depth > 0) & np.isfinite(raw_conf) & (raw_conf > 0)
+                raw_valid = np.isfinite(raw_depth) & (raw_depth > 0) & np.isfinite(raw_conf) & (raw_conf > 0)
+                if not raw_valid.any():
+                    raise ValueError(f'accepted frame has no usable depth: {record.image}')
+                work_depth = np.where(raw_valid, raw_depth, 0.0).astype(np.float32, copy=True)
+                if plan.masks_dir is not None:
+                    dyn_m = load_frame_mask(plan.masks_dir, record.image, 'fusion_exclude', raw_depth.shape)
+                    work_depth[dyn_m] = 0.0
                 if plan.max_depth_median_factor is not None or plan.mask_sky:
                     sky_m, far_m = sky_and_far_mask(
-                        raw_depth,
+                        work_depth,
                         image_all[f_idx],
                         max_depth_factor=plan.max_depth_median_factor,
                         mask_sky=plan.mask_sky,
                     )
-                    valid &= ~(sky_m | far_m)
+                    work_depth[sky_m | far_m] = 0.0
+                valid = (work_depth > 0.0) & np.isfinite(raw_conf) & (raw_conf > 0.0)
                 valid_count = int(valid.sum())
                 total_count = int(valid.size)
-                if valid_count == 0:
+                if valid_count == 0 and plan.masks_dir is None:
                     raise ValueError(f'accepted frame has no usable depth: {record.image}')
-                masked_depth = np.where(valid, raw_depth, 0.0).astype(np.float32, copy=True)
+                masked_depth = np.where(valid, work_depth, 0.0).astype(np.float32, copy=True)
                 yield AcceptedFrameData(
                     record=record,
                     depth=masked_depth,
@@ -469,6 +523,7 @@ def iter_accepted_frames(plan: AcceptedRunPlan):
                     extrinsics=ext64,
                     valid_pixels=valid_count,
                     dropped_pixels=total_count - valid_count,
+                    conf=raw_conf.astype(np.float32, copy=False),
                 )
 
 
@@ -575,6 +630,8 @@ def verify_real_fusion_consistency(
         rec = frame_data.record
         if rec.image not in target_images:
             continue
+        if frame_data.valid_pixels < samples_per_window:
+            continue
         summary_item = summary_by_image[rec.image]
         fused_name = summary_item['data']
         if Path(fused_name).name != fused_name:
@@ -652,7 +709,7 @@ def compute_scaled_depth_range(plan: AcceptedRunPlan) -> tuple[float, float]:
         scaled = scale_axial_depth(frame_data.depth, frame_data.record.scale_to_first)
         positive = scaled[scaled > 0.0]
         if positive.size == 0:
-            raise ValueError(f'accepted frame has no positive scaled depth: {frame_data.record.image}')
+            continue
         min_depth = min(min_depth, float(positive.min()))
         max_depth = max(max_depth, float(positive.max()))
     if not math.isfinite(min_depth) or not math.isfinite(max_depth) or max_depth <= 0.0:
@@ -667,7 +724,7 @@ def compute_reference_depth(plan: AcceptedRunPlan) -> tuple[float, list[dict]]:
         scaled = scale_axial_depth(frame_data.depth, frame_data.record.scale_to_first)
         positive = scaled[scaled > 0.0]
         if positive.size == 0:
-            raise ValueError(f'accepted frame has no positive scaled depth: {frame_data.record.image}')
+            continue
         contributing.append({
             'image': frame_data.record.image,
             'window': int(frame_data.record.window),
@@ -735,6 +792,9 @@ def integrate_run_tsdf(
     sdf_trunc: float = 0.12,
     depth_trunc: float | None = None,
     depth_sampling_stride: int = 1,
+    clean_surface: bool = False,
+    min_conf_percentile: float = 5.0,
+    depth_edge_rel_tol: float = 0.18,
 ) -> TSDFIntegrationResult:
     """Integrate all unique accepted frames of a run into one CPU Open3D ScalableTSDFVolume."""
     import open3d as o3d
@@ -760,8 +820,28 @@ def integrate_run_tsdf(
     for frame_data in iter_accepted_frames(plan):
         rec = frame_data.record
         camera = convert_sim3_camera(frame_data.extrinsics, rec.transform_to_first, rec.scale_to_first)
-        scaled_depth = scale_axial_depth(frame_data.depth, camera.scale)
+        frame_depth = frame_data.depth.copy()
+        filtered_clean = 0
+        if clean_surface and (frame_depth > 0.0).any():
+            pos_before = frame_depth > 0.0
+            smooth_ok = smooth_depth_mask(frame_depth, rel_tol=depth_edge_rel_tol)
+            if int(smooth_ok.sum()) >= 100:
+                filtered_clean += int((pos_before & ~smooth_ok).sum())
+                frame_depth[~smooth_ok] = 0.0
+            if frame_data.conf is not None and min_conf_percentile > 0.0:
+                pos_now = frame_depth > 0.0
+                if int(pos_now.sum()) >= 100:
+                    conf_vals = frame_data.conf[pos_now]
+                    if float(conf_vals.max()) > float(conf_vals.min()):
+                        thresh = float(np.percentile(conf_vals, min_conf_percentile))
+                        low_conf = pos_now & (frame_data.conf < thresh)
+                        if int((pos_now & ~low_conf).sum()) >= 100:
+                            filtered_clean += int(low_conf.sum())
+                            frame_depth[low_conf] = 0.0
+        scaled_depth = scale_axial_depth(frame_depth, camera.scale)
         positive = scaled_depth[scaled_depth > 0.0]
+        if positive.size == 0:
+            continue
         frame_min = float(positive.min())
         frame_max = float(positive.max())
         excluded_far = integrate_frame_into_tsdf(
@@ -780,6 +860,7 @@ def integrate_run_tsdf(
             'scale': camera.scale,
             'valid_depth_pixels': frame_data.valid_pixels,
             'dropped_pixels': frame_data.dropped_pixels,
+            'filtered_edge_and_low_conf_pixels': filtered_clean,
             'excluded_far_pixels': excluded_far,
             'min_scaled_depth': frame_min,
             'max_scaled_depth': frame_max,
@@ -804,7 +885,7 @@ def integrate_run_tsdf(
     )
 
 
-def extract_clean_surface(tsdf_result: TSDFIntegrationResult) -> ExtractedSurface:
+def extract_clean_surface(tsdf_result: TSDFIntegrationResult, remove_floaters: bool = False) -> ExtractedSurface:
     """Extract Marching Cubes triangles and apply structural cleanup without smoothing or hole filling."""
     o3d_mesh = tsdf_result.volume.extract_triangle_mesh()
     raw_vertex_count = len(o3d_mesh.vertices)
@@ -814,6 +895,22 @@ def extract_clean_surface(tsdf_result: TSDFIntegrationResult) -> ExtractedSurfac
     o3d_mesh.remove_duplicated_triangles()
     o3d_mesh.remove_degenerate_triangles()
     o3d_mesh.remove_unreferenced_vertices()
+
+    removed_floater_tris = 0
+    removed_floater_clusters = 0
+    if remove_floaters and len(o3d_mesh.triangles) > 0:
+        tri_clusters, cluster_n_tris, _ = o3d_mesh.cluster_connected_triangles()
+        tri_clusters = np.asarray(tri_clusters, dtype=np.int64)
+        cluster_n_tris = np.asarray(cluster_n_tris, dtype=np.int64)
+        min_component_tris = max(120, int(0.015 * len(o3d_mesh.triangles)))
+        if np.any(cluster_n_tris >= min_component_tris):
+            remove_mask = cluster_n_tris[tri_clusters] < min_component_tris
+            if np.any(remove_mask):
+                removed_floater_tris = int(remove_mask.sum())
+                removed_floater_clusters = int((cluster_n_tris < min_component_tris).sum())
+                o3d_mesh.remove_triangles_by_mask(remove_mask.tolist())
+                o3d_mesh.remove_unreferenced_vertices()
+
     o3d_mesh.compute_vertex_normals()
 
     vertices = np.asarray(o3d_mesh.vertices, dtype=np.float64)
@@ -847,6 +944,8 @@ def extract_clean_surface(tsdf_result: TSDFIntegrationResult) -> ExtractedSurfac
         normals_rdf=normals,
         raw_vertex_count=raw_vertex_count,
         raw_triangle_count=raw_triangle_count,
+        removed_floater_triangles=removed_floater_tris,
+        removed_floater_clusters=removed_floater_clusters,
     )
 
 
@@ -1446,6 +1545,7 @@ def export_run_mesh(
     simplify_planes: bool = False,
     auto_scale: bool = False,
     voxel_size_over_d: float = FROZEN_VOXEL_SIZE_OVER_D,
+    clean_surface: bool = False,
 ) -> dict:
     """Validate accepted frames, integrate into TSDF, export gray GLB, validate, and publish atomically."""
     import trimesh
@@ -1482,10 +1582,16 @@ def export_run_mesh(
             dtype=np.float64,
         )
 
-    tsdf_result = integrate_run_tsdf(plan, voxel_size=voxel_size, sdf_trunc=sdf_trunc, depth_trunc=depth_trunc)
+    tsdf_result = integrate_run_tsdf(
+        plan,
+        voxel_size=voxel_size,
+        sdf_trunc=sdf_trunc,
+        depth_trunc=depth_trunc,
+        clean_surface=clean_surface,
+    )
 
     export_start = time.perf_counter()
-    raw_surface = extract_clean_surface(tsdf_result)
+    raw_surface = extract_clean_surface(tsdf_result, remove_floaters=clean_surface)
     planar_info = None
     if simplify_planes:
         reg = regularize_planar_patches(
@@ -1560,6 +1666,7 @@ def export_run_mesh(
             'alignment_json_sha256': prediction_hash(plan.run_dir / 'alignment.json'),
             'summary_json_sha256': prediction_hash(plan.fusion_dir / 'summary.json'),
             'frames_json_sha256': prediction_hash(frames_json) if frames_json.is_file() else None,
+            'masks_json_sha256': prediction_hash(plan.masks_dir / 'masks.json') if plan.masks_dir is not None else None,
             'window_prediction_sha256': {
                 str(rec.window): rec.prediction_sha256 for rec in plan.records
             },
@@ -1583,9 +1690,13 @@ def export_run_mesh(
             'skipped_windows': list(plan.skipped_windows),
             'integrated_frames': list(tsdf_result.integrated_frames),
             'depth_mask_policy': (
-                'finite_positive_depth_and_confidence+sky_and_far_mask'
-                if (plan.max_depth_median_factor is not None or plan.mask_sky)
-                else 'finite_positive_depth_and_confidence'
+                'finite_positive_depth_and_confidence'
+                + ('+dynamic_mask' if plan.masks_dir is not None else '')
+                + ('+sky_and_far_mask' if (plan.max_depth_median_factor is not None or plan.mask_sky) else '')
+            ),
+            'dynamic_masking': (
+                json.loads((plan.masks_dir / 'masks.json').read_text()).get('summary')
+                if plan.masks_dir is not None else None
             ),
             'conventions': {
                 'camera_axes': 'RDF',
@@ -1608,6 +1719,7 @@ def export_run_mesh(
                 'mask_sky': plan.mask_sky,
                 'simplify_planes': simplify_planes,
                 'auto_scale': auto_scale,
+                'clean_surface': clean_surface,
             },
             'scale_selection': {
                 'mode': 'auto_ratio_d' if auto_scale else 'explicit',
@@ -1624,12 +1736,15 @@ def export_run_mesh(
                 'trimesh': trimesh.__version__,
             },
             'fusion_consistency_check': fusion_check,
+            'pose_graph': json.loads((plan.run_dir / 'alignment.json').read_text()).get('pose_graph'),
             'planar_regularization': planar_info,
             'mesh': {
                 'surface_stage': surface_stage,
                 'variants': variants,
                 'raw_vertex_count': surface.raw_vertex_count,
                 'raw_triangle_count': surface.raw_triangle_count,
+                'removed_floater_triangles': surface.removed_floater_triangles,
+                'removed_floater_clusters': surface.removed_floater_clusters,
                 'vertex_count': int(len(verts_yup)),
                 'triangle_count': int(len(surface.faces)),
                 'bounds_rdf_min': bounds_rdf[0].tolist(),
@@ -1697,6 +1812,11 @@ def main() -> int:
         default=FROZEN_VOXEL_SIZE_OVER_D,
         help='Dimensionless voxel_size/D ratio used with --auto-scale',
     )
+    parser.add_argument(
+        '--clean-surface',
+        action='store_true',
+        help='Filter depth-discontinuity flying pixels, bottom-5%% confidence tail, and tiny floater clusters',
+    )
     args = parser.parse_args()
 
     try:
@@ -1710,6 +1830,7 @@ def main() -> int:
             simplify_planes=args.simplify_planes,
             auto_scale=args.auto_scale,
             voxel_size_over_d=args.voxel_size_over_d,
+            clean_surface=args.clean_surface,
         )
         print(
             f"Exported {report['mesh']['triangle_count']} triangles ({report['mesh']['vertex_count']} vertices) "

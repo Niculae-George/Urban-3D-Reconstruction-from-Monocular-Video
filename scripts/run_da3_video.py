@@ -12,9 +12,11 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
 MODEL = Path('models/pretrained/depth-anything-3-small')
+MASK_MODEL = Path('models/pretrained/maskrcnn-resnet50-fpn-v2/maskrcnn_resnet50_fpn_v2_coco-73cbd019.pth')
+MASK_DYNAMIC = True
 WINDOW_SIZE = 8
-STRIDE = 6
-PROCESS_RES = 350
+STRIDE = 5
+PROCESS_RES = 504
 REFERENCE_VIEW = 'saddle_balanced'
 MAX_MEDIAN_ERROR = 0.15
 MAX_P90_ERROR = 0.4
@@ -24,6 +26,10 @@ CELL_SIZE = 0.04
 MESH_PYTHON = SCRIPTS.parent / '.venv-mesh/bin/python'
 VOXEL_SIZE_OVER_D = 0.02 / 0.3791218250989914
 SIMPLIFY_PLANES = True
+CLEAN_SURFACE = True
+SKIP_WINDOW_GLB = True
+OPTIMIZE_GRAPH = True
+MAX_PREVIEW_POINTS = 2_000_000
 
 
 def timestamp():
@@ -43,8 +49,8 @@ def check_alignment(report, returncode, window_count):
     if len(windows) != window_count:
         raise ValueError('alignment report does not cover every reconstructed window')
 
-    accepted = sum(1 for _ in takewhile(lambda window: window['status'] == 'accepted', windows))
-    rejected = windows[accepted:]
+    accepted = sum(1 for window in windows if window['status'] == 'accepted')
+    rejected = [window for window in windows if window['status'] != 'accepted']
     if returncode == 0 and report['status'] == 'ok' and not rejected:
         return None
     if not accepted:
@@ -52,6 +58,12 @@ def check_alignment(report, returncode, window_count):
         raise ValueError(f'alignment rejected the first window: {reason}')
     if returncode != 1 or report['status'] != 'failed' or not rejected:
         raise ValueError('alignment exit status and report disagree')
+
+    if report.get('selected_segment') is not None:
+        return (
+            f"Overlap residual threshold exceeded at window {rejected[0]['index'] + 1}; "
+            f"retained longest connected segment ({accepted}/{window_count} windows)."
+        )
 
     for offset, window in enumerate(rejected):
         # A threshold failure leaves a checked prefix and blocks transform propagation.
@@ -67,6 +79,7 @@ def run(run_dir, run_id):
     frames_json = run_dir / 'frames.json'
     image_list = run_dir / 'images.json'
     reconstruction = run_dir / 'input'
+    masks_dir = run_dir / 'masks'
     alignment = run_dir / 'alignment.json'
     fusion = run_dir / 'fusion'
     viewer = run_dir / 'viewer.json'
@@ -90,9 +103,16 @@ def run(run_dir, run_id):
         'max_p90_error': MAX_P90_ERROR,
         'max_depth_median_factor': MAX_DEPTH_FACTOR,
         'mask_sky': MASK_SKY,
+        'mask_dynamic': MASK_DYNAMIC,
+        'mask_model': str(MASK_MODEL),
+        'robust_alignment': True,
         'cell_size': CELL_SIZE,
         'voxel_size_over_d': VOXEL_SIZE_OVER_D,
         'simplify_planes': SIMPLIFY_PLANES,
+        'clean_surface': CLEAN_SURFACE,
+        'skip_window_glb': SKIP_WINDOW_GLB,
+        'optimize_graph': OPTIMIZE_GRAPH,
+        'max_preview_points': MAX_PREVIEW_POINTS,
         'units': 'relative',
     }
     # The exclusive settings file also prevents another worker from reusing this run.
@@ -144,16 +164,24 @@ def run(run_dir, run_id):
 
         step('reconstruct', 'reconstruct_da3.py', '--images-json', image_list,
              '--model', MODEL, '--output', reconstruction, '--window-size', WINDOW_SIZE,
-             '--stride', STRIDE, '--process-res', PROCESS_RES, '--ref-view-strategy', REFERENCE_VIEW)
+             '--stride', STRIDE, '--process-res', PROCESS_RES, '--ref-view-strategy', REFERENCE_VIEW,
+             *(('--skip-window-glb',) if SKIP_WINDOW_GLB else ()))
         manifest = read_json(reconstruction / 'run.json')
         window_count = len(manifest.get('windows', manifest.get('pairs', [])))
         if window_count < 2:
             raise ValueError('reconstruction did not produce two overlapping windows')
 
+        if MASK_DYNAMIC:
+            step('mask', 'mask_da3.py', 'segment', reconstruction,
+                 '--output-dir', masks_dir, '--weights', MASK_MODEL)
+
         returncode = step('align', 'align_da3.py', reconstruction, '--output', alignment,
                           '--max-median-error', MAX_MEDIAN_ERROR, '--max-p90-error', MAX_P90_ERROR,
                           '--max-depth-factor', MAX_DEPTH_FACTOR,
                           *(('--mask-sky',) if MASK_SKY else ()),
+                          *(('--masks-dir', masks_dir) if MASK_DYNAMIC else ()),
+                          '--robust',
+                          *(('--optimize-graph',) if OPTIMIZE_GRAPH else ()),
                           allow_rejection=True)
         if not alignment.is_file():
             raise RuntimeError(f'alignment exited with code {returncode} without an acceptance report')
@@ -161,13 +189,20 @@ def run(run_dir, run_id):
         if rejection:
             log(rejection)
 
-        step('fuse', 'fuse_da3.py', reconstruction, alignment, '--output-dir', fusion)
+        if MASK_DYNAMIC:
+            step('classify_motion', 'mask_da3.py', 'classify-motion', run_dir,
+                 '--alignment', alignment, '--masks-dir', masks_dir, '--save-previews')
+
+        step('fuse', 'fuse_da3.py', reconstruction, alignment, '--output-dir', fusion,
+             *(('--masks-dir', masks_dir) if MASK_DYNAMIC else ()),
+             '--max-preview-points', MAX_PREVIEW_POINTS)
         step('export', 'export_da3_voxels.py', fusion, '--output', viewer,
              '--run-id', run_id, '--cell-size', CELL_SIZE, '--frames-json', frames_json)
         mesh_python = MESH_PYTHON if MESH_PYTHON.is_file() else sys.executable
         step('mesh', 'export_da3_mesh.py', run_dir, '--output-dir', mesh_dir,
              '--auto-scale', '--voxel-size-over-d', VOXEL_SIZE_OVER_D,
              *(('--simplify-planes',) if SIMPLIFY_PLANES else ()),
+             *(('--clean-surface',) if CLEAN_SURFACE else ()),
              '--run-id', run_id, python_exe=mesh_python)
         if not (mesh_dir / 'map.glb').is_file() or not (mesh_dir / 'mesh-report.json').is_file():
             raise RuntimeError('mesh stage did not publish map.glb and mesh-report.json')
